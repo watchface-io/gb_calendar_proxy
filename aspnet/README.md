@@ -7,6 +7,7 @@ Two files, no packages. Needs .NET 10. For another version, change `TargetFramew
 3. Put the address in the app: Settings > Own proxy address.
 
 For a server, `dotnet publish -c Release -o publish` gives a folder with everything in it, `holidays.json` too.
+The `aspnet-publish` zip in the [releases](https://github.com/Watchface-io/gb_calendar_proxy/releases) is that folder.
 Start it there with `dotnet CalendarProxy.dll`, behind nginx or Caddy. On IIS, install the ASP.NET Core Hosting
 Bundle and point a site with application pool "No Managed Code" at the folder.
 
