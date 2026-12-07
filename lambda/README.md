@@ -16,7 +16,7 @@ Leave out the secret and anyone who finds the address can use your proxy. To cha
 the function > Configuration > Environment variables > `PROXY_SECRET`. Put `AWS_REGION=eu-west-1` in front for a
 region near you (the default is `us-east-1`), or `FUNCTION_NAME=...` for another name.
 
-No script? In the AWS console, create a Python function, upload a zip with `lambda_function.py`,
-`../python/proxy.py` and `../holidays.json`, set the timeout to 20 seconds and add a Function URL with auth type NONE.
+No script? In the AWS console, create a Python function, upload the `lambda-upload` zip from the
+[releases](https://github.com/Watchface-io/gb_calendar_proxy/releases), set the timeout to 20 seconds and add a Function URL with auth type NONE.
 
 To remove it, delete the function and the role `calendar-gb-proxy-role`.

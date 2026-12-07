@@ -29,6 +29,9 @@ They all do the same. Take the one that fits your hosting.
 
 No database, nothing is stored.
 
+Every [release](https://github.com/Watchface-io/gb_calendar_proxy/releases) has a zip per folder, the Go program
+ready for each system, the ASP.NET publish folder and the zip for Lambda.
+
 ## Setup
 
 1. Get one of them running on an `https://` address.
@@ -81,3 +84,7 @@ python3 test/conformance.py http://127.0.0.1:8080/
 ## Questions
 
 Open an issue here, or use "Contact Developer" on the app's page in the Connect IQ store.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

@@ -2,7 +2,8 @@
 
 Standard library only. Needs Go 1.22 or newer to build; the program itself needs nothing.
 
-1. Build it: `go build -o calendar-proxy .` (for a Raspberry Pi: `GOOS=linux GOARCH=arm64 go build -o calendar-proxy .`).
+1. Download it for your system from the
+   [releases](https://github.com/Watchface-io/gb_calendar_proxy/releases), or build it: `go build -o calendar-proxy .` (for a Raspberry Pi: `GOOS=linux GOARCH=arm64 go build -o calendar-proxy .`).
 2. Copy `calendar-proxy` and `holidays.json` to your server, both in the same folder (or `holidays.json` one
    folder up).
 3. Run `./calendar-proxy`. It listens on port 8080, `PORT=8000 ./calendar-proxy` picks another one.
