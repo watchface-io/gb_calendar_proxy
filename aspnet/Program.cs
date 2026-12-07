@@ -1,201 +1,150 @@
-// Calendar - GB: your own proxy, in C# (ASP.NET Core). See README.md, and ../PROTOCOL.md for what it does.
-//
-// The watch asks this app for a part of a Google Calendar, the app fetches the calendar's secret
-// iCal address from Google and answers with the events as a small piece of JSON.
-//
-// Settings (environment variables, all optional):
-//     PORT            the port to listen on (8080)
-//     PROXY_SECRET    when set, a request must carry t=<this>: put ?t=<this> behind the address in the app
-//     ICAL_TEST_FEED  tests only: a file that is read in place of the address (see ../test)
-using System.Net;
+// Calendar - GB: your own proxy, see README.md and ../PROTOCOL.md.
+// Settings: PORT (8080), PROXY_SECRET (a request must then carry t=<secret>),
+// ICAL_TEST_FEED (tests only: a file that is read in place of Google).
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-var port = int.Parse(Environment.GetEnvironmentVariable("PORT") ?? "8080");
+var port = Environment.GetEnvironmentVariable("PORT") ?? "8080";
 var builder = WebApplication.CreateBuilder(args);
-builder.Logging.ClearProviders();  // no log: the request line holds the secret address
-builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
-builder.WebHost.ConfigureKestrel(o => o.AddServerHeader = false);
+builder.Logging.ClearProviders();  // ASP.NET logs every request line, and that holds the secret calendar address
 var app = builder.Build();
 
-// Any path, GET only
-app.MapGet("/{**path}", async (HttpContext ctx) =>
+app.MapGet("/{**path}", async (HttpContext context) =>
 {
-    var (status, body) = await Proxy.Answer(Proxy.ParseQuery(ctx.Request.QueryString.Value ?? ""));
-    ctx.Response.StatusCode = status;
-    ctx.Response.ContentType = "application/json; charset=utf-8";
-    ctx.Response.Headers.CacheControl = "no-store";
-    ctx.Response.ContentLength = body.Length;
-    await ctx.Response.Body.WriteAsync(body);
+    var (status, json) = await Proxy.Answer(context.Request.Query);
+    context.Response.Headers.CacheControl = "no-store";
+    return Results.Text(json, "application/json", Encoding.UTF8, status);
 });
 
 Console.Error.WriteLine($"Calendar - GB proxy on port {port}");
-app.Run();
+app.Run($"http://0.0.0.0:{port}");
+
+record HolidayTable(Dictionary<string, string[]> Languages, string[] Countries);
 
 static class Proxy
 {
-    static readonly TimeSpan Timeout = TimeSpan.FromSeconds(8);  // seconds to wait for Google
-    const int MaxBytes = 8 * 1024 * 1024;                         // a bigger calendar is refused (413)
+    const int MaxBytes = 8 * 1024 * 1024;
+    static readonly TimeSpan Timeout = TimeSpan.FromSeconds(8);
+    static readonly string? Secret = Environment.GetEnvironmentVariable("PROXY_SECRET");
+    static readonly string? TestFeed = Environment.GetEnvironmentVariable("ICAL_TEST_FEED");
 
     // Only Google's own calendar addresses are ever fetched
-    static readonly Regex Url = new(@"^https://calendar\.google\.com/calendar/ical/[A-Za-z0-9%._@~+\-]+/[A-Za-z0-9\-]+/[a-z]+\.ics$");
-    const string Holiday = "https://calendar.google.com/calendar/ical/{0}.{1}%23holiday%40group.v.calendar.google.com/public/basic.ics";
+    static readonly Regex GoogleCalendar = new(@"^https://calendar\.google\.com/calendar/ical/[A-Za-z0-9%._@~+\-]+/[A-Za-z0-9\-]+/[a-z]+\.ics$");
 
-    static readonly HttpClient Http = new(new SocketsHttpHandler { AllowAutoRedirect = true })
+    static readonly HttpClient Http = new()
     {
-        Timeout = System.Threading.Timeout.InfiniteTimeSpan,  // the 8 seconds are set per request, for headers and body together
+        DefaultRequestHeaders = { { "User-Agent", "CalendarGBProxy/1.0" }, { "Accept", "text/calendar" } },
     };
 
-    /// <summary>The query string as name -> first value, like Python's parse_qs: empty values are left out.</summary>
-    public static Dictionary<string, string> ParseQuery(string query)
+    public static async Task<(int Status, string Json)> Answer(IQueryCollection query)
     {
-        var q = new Dictionary<string, string>();
-        foreach (var field in query.TrimStart('?').Split('&'))
-        {
-            int eq = field.IndexOf('=');
-            if (eq < 0)
-                continue;
-            var name = WebUtility.UrlDecode(field.Substring(0, eq));
-            var value = WebUtility.UrlDecode(field.Substring(eq + 1));
-            if (value.Length > 0 && !q.ContainsKey(name))
-                q[name] = value;
-        }
-        return q;
-    }
+        string? Param(string name) => query[name].FirstOrDefault();
+        long Number(string name, long fallback) => long.TryParse(Param(name), out var n) ? n : fallback;
 
-    // --- Fetching --------------------------------------------------------------------------------------
+        if (!string.IsNullOrEmpty(Secret) && Param("t") != Secret)
+            return Error(403);
 
-    /// <summary>-> (status, text): 200 and the calendar, or the status for the watch (404 address refused,
-    /// 413 too big, 502 Google down, 504 too slow).</summary>
-    static async Task<(int, string)> Fetch(string url)
-    {
-        var test = Environment.GetEnvironmentVariable("ICAL_TEST_FEED");
-        if (!string.IsNullOrEmpty(test))
-            return (200, Encoding.UTF8.GetString(await File.ReadAllBytesAsync(test)));
-        using var cts = new CancellationTokenSource(Timeout);
-        try
-        {
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("User-Agent", "CalendarGBProxy/1.0");
-            req.Headers.TryAddWithoutValidation("Accept", "text/calendar");
-            using var r = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-            int code = (int)r.StatusCode;
-            if (code is 400 or 401 or 403 or 404 or 410)
-                return (404, "");
-            // A redirect that was not followed (to http): not a calendar
-            if (code is 301 or 302 or 303 or 307 or 308)
-                return (404, "");
-            if (code < 200 || code > 299)
-                return (502, "");
-            // Read at most one byte more than allowed
-            using var stream = await r.Content.ReadAsStreamAsync(cts.Token);
-            var data = new MemoryStream();
-            var buffer = new byte[81920];
-            int got;
-            while (data.Length <= MaxBytes && (got = await stream.ReadAsync(buffer, cts.Token)) > 0)
-                data.Write(buffer, 0, got);
-            if (data.Length > MaxBytes)
-                return (413, "");
-            // Sent on to another page (a login page): not a calendar
-            if (!Url.IsMatch(r.RequestMessage?.RequestUri?.AbsoluteUri ?? ""))
-                return (404, "");
-            return (200, Encoding.UTF8.GetString(data.GetBuffer(), 0, (int)data.Length));
-        }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested)
-        {
-            return (504, "");
-        }
-        catch (Exception)
-        {
-            return (502, "");
-        }
-    }
-
-    // --- Holidays --------------------------------------------------------------------------------------
-
-    /// <summary>The address of Google's public holiday calendar for the app's country and language numbers, null
-    /// without holidays.json (next to this app or one folder up).</summary>
-    static string? HolidayUrl(string? country, string? lang)
-    {
-        var here = AppContext.BaseDirectory;
-        foreach (var path in new[] { Path.Combine(here, "holidays.json"), Path.Combine(here, "..", "holidays.json") })
-        {
-            if (!File.Exists(path))
-                continue;
-            using var table = JsonDocument.Parse(File.ReadAllText(path));
-            string code = "en", own = "usa";
-            var key = Calendar.Clamp(lang, 0, 1 << 30, 0).ToString();
-            if (table.RootElement.GetProperty("languages").TryGetProperty(key, out var pair))
-            {
-                code = pair[0].GetString()!;
-                own = pair[1].GetString()!;
-            }
-            var countries = table.RootElement.GetProperty("countries");
-            long c = Calendar.Clamp(country, 0, countries.GetArrayLength(), 0);
-            return string.Format(Holiday, code, c != 0 ? countries[(int)c - 1].GetString() : own);
-        }
-        return null;
-    }
-
-    // --- One request -----------------------------------------------------------------------------------
-
-    /// <summary>The body of an error answer: {"err":status}.</summary>
-    static byte[] Error(int status) => Encoding.UTF8.GetBytes("{\"err\":" + status + "}");
-
-    /// <summary>One request (q: the query) -> (status, body as bytes).</summary>
-    public static async Task<(int, byte[])> Answer(Dictionary<string, string> q)
-    {
-        var secret = Environment.GetEnvironmentVariable("PROXY_SECRET") ?? "";
-        if (secret != "" && q.GetValueOrDefault("t", "") != secret)
-            return (403, Error(403));
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        long start = Calendar.Clamp(q.GetValueOrDefault("s"), 0, 1L << 40, now);
-        long end = Calendar.Clamp(q.GetValueOrDefault("e"), 0, 1L << 40, now + 366 * Calendar.Day);
-        bool followUp = q.GetValueOrDefault("c") == "1";
-        bool allday = q.GetValueOrDefault("a", "1") != "0";
-        long size = Calendar.Clamp(q.GetValueOrDefault("mem"), 0, 1 << 30, Calendar.BytesDefault * Calendar.MemShare) / Calendar.MemShare;
-        size = Math.Max(Calendar.BytesMin, Math.Min(Calendar.BytesMax, size));
+        long from = Number("s", now);
+        long to = Number("e", now + 366 * 86400);
+        bool allDay = Param("a") != "0";
+        int size = (int)Math.Clamp(Number("mem", 15000) / 5, 700, 7000);
 
-        bool holidays = q.ContainsKey("hd");
+        bool holidays = query.ContainsKey("hd");
         string? url;
         if (holidays)
         {
-            url = HolidayUrl(q.GetValueOrDefault("hd"), q.GetValueOrDefault("l"));
-            allday = true;
-            if (url == null)
-                return (404, Error(404));
+            url = HolidayUrl(Param("hd"), Param("l"));
+            if (url is null)
+                return Error(404);
+            allDay = true;
         }
         else
         {
-            url = Calendar.Strip(q.GetValueOrDefault("u", ""));
-            if (!Url.IsMatch(url) || url.Length >= 400)
-                return (400, Error(400));
+            url = Param("u")?.Trim();
+            if (url is null || url.Length >= 400 || !GoogleCalendar.IsMatch(url))
+                return Error(400);
         }
 
         var (status, ics) = await Fetch(url);
-        if (status == 200 && !ics.Substring(0, Math.Min(2000, ics.Length)).ToUpperInvariant().Contains("BEGIN:VCALENDAR"))
+        if (status == 200 && !ics[..Math.Min(2000, ics.Length)].Contains("BEGIN:VCALENDAR", StringComparison.OrdinalIgnoreCase))
             status = 422;
         if (status != 200)
-            return (status, Error(status));
+            return Error(status);
         if (holidays)
-            ics = Calendar.NoObservances(ics);
-        List<Entry> ev;
+            ics = Calendar.WithoutObservances(ics);
+
+        List<Event> events;
         try
         {
-            ev = Calendar.Events(ics, start, end, allday);
+            events = Calendar.Events(ics, from, to, allDay);
         }
         catch (Exception)
         {
-            return (422, Error(422));
+            return Error(422);
         }
-        // A first page: what runs at start or begins after it. A follow-up page: what begins from start on
-        if (followUp)
-            ev = ev.Where(e => start <= e.Start && e.Start < end).ToList();
-        else
-            ev = ev.Where(e => e.Start < end && e.End + (e.AllDay == 1 ? Calendar.AlldaySlack : 0) > start).ToList();
-        var (part, next) = Calendar.Trim(ev, size);
-        var json = "{\"e\":[" + string.Join(",", part.Select(e => Calendar.Json(e))) + "],\"x\":" + next + "}";
-        return (200, Encoding.UTF8.GetBytes(json));
+
+        // A first page holds what still runs at `from`, a follow-up page what begins from `from` on
+        events = Param("c") == "1"
+            ? events.Where(e => e.Start >= from && e.Start < to).ToList()
+            : events.Where(e => e.Start < to && e.End + (e.AllDay ? Calendar.AllDaySlack : 0) > from).ToList();
+        return (200, Calendar.Page(events, size));
+    }
+
+    static (int, string) Error(int status) => (status, $"{{\"err\":{status}}}");
+
+    static async Task<(int Status, string Ics)> Fetch(string url)
+    {
+        if (!string.IsNullOrEmpty(TestFeed))
+            return (200, await File.ReadAllTextAsync(TestFeed));
+
+        using var timeout = new CancellationTokenSource(Timeout);
+        try
+        {
+            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            // Google refuses a reset or mistyped address. A redirect that is not followed goes to plain http.
+            if ((int)response.StatusCode is 400 or 401 or 403 or 404 or 410 or (>= 300 and < 400))
+                return (404, "");
+            if (!response.IsSuccessStatusCode)
+                return (502, "");
+            // Sent on to a login page in place of the calendar
+            if (!GoogleCalendar.IsMatch(response.RequestMessage?.RequestUri?.AbsoluteUri ?? ""))
+                return (404, "");
+
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            var body = new MemoryStream();
+            var chunk = new byte[81920];
+            int read;
+            while ((read = await stream.ReadAsync(chunk, timeout.Token)) > 0)
+            {
+                body.Write(chunk, 0, read);
+                if (body.Length > MaxBytes)
+                    return (413, "");
+            }
+            return (200, Encoding.UTF8.GetString(body.GetBuffer(), 0, (int)body.Length));
+        }
+        catch (Exception)
+        {
+            return (timeout.IsCancellationRequested ? 504 : 502, "");
+        }
+    }
+
+    // Google's public holiday calendar for the app's country number and the watch's language number,
+    // null without holidays.json (next to the app or one folder up)
+    static string? HolidayUrl(string? country, string? language)
+    {
+        var path = new[] { "holidays.json", "../holidays.json" }
+            .Select(name => Path.Combine(AppContext.BaseDirectory, name))
+            .FirstOrDefault(File.Exists);
+        if (path is null)
+            return null;
+
+        var table = JsonSerializer.Deserialize<HolidayTable>(File.ReadAllText(path), JsonSerializerOptions.Web)!;
+        var (code, ownCountry) = table.Languages.GetValueOrDefault(language ?? "") is [var c, var o] ? (c, o) : ("en", "usa");
+        int.TryParse(country, out int n);
+        n = Math.Clamp(n, 0, table.Countries.Length);
+        var name = n > 0 ? table.Countries[n - 1] : ownCountry;
+        return $"https://calendar.google.com/calendar/ical/{code}.{name}%23holiday%40group.v.calendar.google.com/public/basic.ics";
     }
 }

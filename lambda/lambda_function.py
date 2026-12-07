@@ -1,13 +1,9 @@
-"""Calendar - GB: your own proxy as an AWS Lambda function with a Function URL (HTTPS included).
-
-The work is done by ../python/proxy.py: deploy.sh puts that script and holidays.json in the same zip.
-Settings: the environment variable PROXY_SECRET of the function (see README.md).
-"""
+# The Python proxy as an AWS Lambda function behind a Function URL.
+# deploy.sh zips this file together with ../python/proxy.py and ../holidays.json.
 import proxy
 
 
 def lambda_handler(event, context):
-    """One request of a Function URL (or an API Gateway HTTP API) -> its answer."""
     status, body = proxy.answer(event.get("queryStringParameters") or {})
     return {
         "statusCode": status,

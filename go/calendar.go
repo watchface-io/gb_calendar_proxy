@@ -1,402 +1,221 @@
 package main
 
-// The calendar part: iCal text -> events, repeating events, and pages of JSON. A port of ../python/proxy.py,
-// with the same functions under the same names where Go allows it.
-//
-// A local date-time without its zone (Python's "naive" datetime) is kept here as a time.Time in UTC that
-// holds the wall clock; epoch() turns it into seconds since 1970 for a zone.
-
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
+	"cmp"
 	"html"
+	"math"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 const (
-	textMax      = 40        // title / location characters
-	descMax      = 80        // description characters
-	first        = 3         // the first events always go, without their description when it is tight
-	alldaySlack  = 14 * 3600 // an all-day event still runs somewhere on earth this long after its UTC end
-	day          = 86400     // seconds
-	maxSteps     = 20000     // a repeating event is followed this many periods at most
-	lastYear     = 9999      // Python's dates end here: going further is an error (the answer is 422)
-	yearlyLimit  = 9000      // a yearly event stops here
-	jsonOverhead = 16        // {"e":[],"x":...} around the events
+	day = 24 * 60 * 60
+	// An all-day event starts and ends at 00:00 UTC, but its day is not over everywhere on earth until 14 hours later.
+	allDaySlack = 14 * 60 * 60
 )
 
-var weekdays = map[string]int{"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
-
-var errOutOfRange = errors.New("date out of range")
-
-// isSpace reports whether r is white space as Python's str.isspace sees it (Go's list plus 0x1c-0x1f).
-func isSpace(r rune) bool {
-	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
+// An event as the watch gets it.
+type entry struct {
+	start, end  int64
+	allDay      int // 1 for an all-day event
+	title       string
+	location    string
+	description string
 }
 
-// spaceClass is the same white space as a regexp character class (Python's \s).
-const spaceClass = `[\t-\r\x{1c}-\x{20}\x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]`
+// A VEVENT. Its start is a wall clock time kept in a time.Time in UTC; unix() turns it into a moment in tz.
+type event struct {
+	uid, title, location, description string
 
-// strip removes white space at both ends, as Python's str.strip().
-func strip(s string) string {
-	return strings.TrimFunc(s, isSpace)
+	start        time.Time
+	tz           *time.Location // nil for an all-day event
+	length       int64          // seconds
+	rule         map[string]string
+	until        int64 // the last moment the rule may start an occurrence
+	exdates      map[int64]bool
+	recurrenceID *int64 // set when this event replaces one occurrence of a repeating event
+	cancelled    bool
 }
 
-// head returns the first n characters (not bytes) of s.
-func head(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+type property struct {
+	name   string
+	params map[string]string
+	value  string
+}
+
+// events returns the calendar's events for one page, sorted by start, all-day first, then by end. A first page
+// gets what still runs at from or begins before to, a follow-up page what begins from from on.
+func events(ics string, from, to int64, followUp, withAllDay bool) []entry {
+	parsed := parse(ics)
+	type occurrence struct {
+		uid   string
+		start int64
 	}
-	return string(r[:n])
-}
-
-// pyInt reads a whole number as Python's int() does; a number too big for Go is kept at the largest value.
-func pyInt(s string) (int64, bool) {
-	s = strip(s)
-	// Python also takes 1_000: one _ between two digits
-	if strings.Contains(s, "_") {
-		digits := strings.TrimLeft(s, "+-")
-		if strings.HasPrefix(digits, "_") || strings.HasSuffix(s, "_") || strings.Contains(s, "__") {
-			return 0, false
-		}
-		s = strings.ReplaceAll(s, "_", "")
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		return 0, false
-	}
-	return n, true
-}
-
-// clamp returns v as a whole number between lo and hi, def when it is not a number.
-func clamp(v string, lo, hi, def int64) int64 {
-	n, ok := pyInt(v)
-	if !ok {
-		return def
-	}
-	return max(lo, min(hi, n))
-}
-
-// --- iCal text -> events ---------------------------------------------------------------------------
-
-// unfold splits the text into content lines: a line starting with a space or tab continues the one before.
-func unfold(text string) []string {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
-	var out []string
-	for _, line := range strings.Split(text, "\n") {
-		if (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) && len(out) > 0 {
-			out[len(out)-1] += line[1:]
-		} else if line != "" {
-			out = append(out, line)
+	replaced := map[occurrence]bool{}
+	for _, e := range parsed {
+		if e.recurrenceID != nil {
+			replaced[occurrence{e.uid, *e.recurrenceID}] = true
 		}
 	}
+
+	var out []entry
+	for _, e := range parsed {
+		allDay, slack := 0, int64(0)
+		if e.tz == nil {
+			allDay, slack = 1, allDaySlack
+		}
+		if e.cancelled || (allDay == 1 && !withAllDay) {
+			continue
+		}
+		repeats := len(e.rule) > 0 && e.recurrenceID == nil
+		starts := []time.Time{e.start}
+		if repeats {
+			starts = occurrences(e, from-slack, to)
+		}
+		for _, s := range starts {
+			start := unix(s, e.tz)
+			end := start + e.length
+			if repeats && (e.exdates[start] || replaced[occurrence{e.uid, start}]) {
+				continue
+			}
+			if start >= to || (followUp && start < from) || (!followUp && end+slack <= from) {
+				continue
+			}
+			out = append(out, entry{start, end, allDay, e.title, e.location, e.description})
+		}
+	}
+	slices.SortStableFunc(out, func(a, b entry) int {
+		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(b.allDay, a.allDay), cmp.Compare(a.end, b.end))
+	})
 	return out
 }
 
-// splitLine: 'DTSTART;TZID=Europe/Amsterdam:2026...' -> "DTSTART", {"TZID": "Europe/Amsterdam"}, "2026...".
-func splitLine(line string) (string, map[string]string, string) {
+func parse(ics string) []*event {
+	lines := unfold(ics)
+	calTZ := time.UTC // for times without a TZID
+	for _, line := range lines {
+		if name, value, _ := strings.Cut(line, ":"); strings.EqualFold(name, "X-WR-TIMEZONE") {
+			calTZ = zone(strings.TrimSpace(value), time.UTC)
+			break
+		}
+	}
+
+	var events []*event
+	var props []property
+	inEvent, depth := false, 0 // depth counts the components inside the event, such as VALARM
+	for _, line := range lines {
+		p := splitLine(line)
+		switch {
+		case p.name == "BEGIN":
+			if inEvent {
+				depth++
+			} else if strings.EqualFold(p.value, "VEVENT") {
+				inEvent, depth, props = true, 0, nil
+			}
+		case p.name == "END":
+			if inEvent && depth > 0 {
+				depth--
+			} else if inEvent && strings.EqualFold(p.value, "VEVENT") {
+				if e := newEvent(props, calTZ); e != nil {
+					events = append(events, e)
+				}
+				inEvent = false
+			}
+		case inEvent && depth == 0:
+			props = append(props, p)
+		}
+	}
+	return events
+}
+
+// unfold returns the content lines: a line that starts with a space or tab continues the one before.
+func unfold(ics string) []string {
+	ics = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(ics)
+	var lines []string
+	for _, line := range strings.Split(ics, "\n") {
+		if len(lines) > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
+			lines[len(lines)-1] += line[1:]
+		} else if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// splitLine splits a line such as DTSTART;TZID=Europe/Amsterdam:20261207T090000. A colon in quotes is part
+// of a parameter.
+func splitLine(line string) property {
 	quoted := false
-	for i := 0; i < len(line); i++ {
-		if line[i] == '"' {
+	for i, c := range line {
+		if c == '"' {
 			quoted = !quoted
-		} else if line[i] == ':' && !quoted {
+		} else if c == ':' && !quoted {
 			parts := strings.Split(line[:i], ";")
 			params := map[string]string{}
 			for _, p := range parts[1:] {
 				k, v, _ := strings.Cut(p, "=")
 				params[strings.ToUpper(k)] = strings.Trim(v, `"`)
 			}
-			return strings.ToUpper(parts[0]), params, line[i+1:]
+			return property{strings.ToUpper(parts[0]), params, line[i+1:]}
 		}
 	}
-	return strings.ToUpper(line), map[string]string{}, ""
+	return property{name: strings.ToUpper(line)}
 }
 
-var escaped = regexp.MustCompile(`\\([nN,;\\])`)
-
-// text unescapes and flattens a TEXT value, cut to n characters.
-func text(v string, n int) string {
-	v = escaped.ReplaceAllStringFunc(v, func(m string) string {
-		if m[1] == 'n' || m[1] == 'N' {
-			return " "
-		}
-		return m[1:]
-	})
-	v = strings.Join(strings.FieldsFunc(v, isSpace), " ")
-	r := []rune(v)
-	if len(r) <= n {
-		return v
-	}
-	return strings.TrimRightFunc(string(r[:n-2]), isSpace) + ".."
-}
-
-var (
-	lineBreakTag = regexp.MustCompile(`(?i)<br` + spaceClass + `*/?>|</p>|</li>|</div>`)
-	anyTag       = regexp.MustCompile(`<[^>]{0,300}>`)
-)
-
-// plain returns a description as plain text: Google sends HTML for events made on the web.
-func plain(v string) string {
-	v = lineBreakTag.ReplaceAllString(v, "\n")
-	v = anyTag.ReplaceAllString(v, "")
-	return strings.ReplaceAll(unescapeHTML(v), " ", " ")
-}
-
-var charRef = regexp.MustCompile(`&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)`)
-
-// unescapeHTML replaces &amp; &#233; &#xE9; and the like, as Python's html.unescape does.
-func unescapeHTML(s string) string {
-	if !strings.Contains(s, "&") {
-		return s
-	}
-	return charRef.ReplaceAllStringFunc(s, func(ref string) string {
-		if ref[1] != '#' {
-			return html.UnescapeString(ref) // a named one: Go and Python share the HTML5 list
-		}
-		digits, base := strings.TrimSuffix(ref[2:], ";"), 10
-		if digits[0] == 'x' || digits[0] == 'X' {
-			digits, base = digits[1:], 16
-		}
-		num, err := strconv.ParseInt(digits, base, 64)
-		switch {
-		case err != nil || num > 0x10FFFF || (num >= 0xD800 && num <= 0xDFFF):
-			return "�"
-		case num == 0 || (num >= 0x80 && num <= 0x9F):
-			return html.UnescapeString("&#" + strconv.FormatInt(num, 10) + ";") // Windows-1252, as Python
-		case num <= 0x08 || num == 0x0B || (num >= 0x0E && num <= 0x1F) || num == 0x7F ||
-			(num >= 0xFDD0 && num <= 0xFDEF) || num&0xFFFE == 0xFFFE:
-			return "" // not a character for HTML
-		}
-		return string(rune(num))
-	})
-}
-
-var zones = struct {
-	sync.Mutex
-	m map[string]*time.Location
-}{m: map[string]*time.Location{}}
-
-// zone returns the time zone with this name, def when there is no name or no such zone.
-func zone(name string, def *time.Location) *time.Location {
-	if name == "" || name == "Local" { // "Local" is Go's word for the server's own zone, not a real one
-		return def
-	}
-	zones.Lock()
-	defer zones.Unlock()
-	if loc, ok := zones.m[name]; ok {
-		return loc
-	}
-	loc, err := time.LoadLocation(name)
-	if err != nil {
-		return def
-	}
-	zones.m[name] = loc
-	return loc
-}
-
-// The formats Python's strptime uses for %Y%m%d and %Y%m%dT%H%M%S, with the same leniency.
-var (
-	dateFormat     = regexp.MustCompile(`(?i)^(\d\d\d\d)(1[0-2]|0[1-9]|[1-9])(3[0-1]|[1-2]\d|0[1-9]|[1-9]| [1-9])`)
-	dateTimeFormat = regexp.MustCompile(`(?i)^(\d\d\d\d)(1[0-2]|0[1-9]|[1-9])(3[0-1]|[1-2]\d|0[1-9]|[1-9]| [1-9])` +
-		`T(2[0-3]|[0-1]\d|\d| \d)([0-5]\d|\d)(6[0-1]|[0-5]\d|\d)`)
-)
-
-// strptime reads a date or date-time as Python's datetime.strptime does: all of s must be used.
-func strptime(format *regexp.Regexp, s string) (time.Time, error) {
-	m := format.FindStringSubmatch(s)
-	if m == nil || len(m[0]) != len(s) {
-		return time.Time{}, errors.New("not a date")
-	}
-	var n [6]int
-	for i, v := range m[1:] {
-		n[i], _ = strconv.Atoi(strings.TrimSpace(v))
-	}
-	y, mo, d, h, mi, sec := n[0], n[1], n[2], n[3], n[4], n[5]
-	if y < 1 || d > daysIn(y, mo) || sec > 59 {
-		return time.Time{}, errors.New("not a date")
-	}
-	return time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC), nil
-}
-
-// when reads a DATE or DATE-TIME -> (local date-time, zone or nil for all-day). UTC times get time.UTC.
-func when(params map[string]string, value string, def *time.Location) (time.Time, *time.Location, error) {
-	value = strip(value)
-	if params["VALUE"] == "DATE" || utf8.RuneCountInString(value) == 8 {
-		d, err := strptime(dateFormat, head(value, 8))
-		return d, nil, err
-	}
-	d, err := strptime(dateTimeFormat, head(value, 15))
-	if strings.HasSuffix(value, "Z") {
-		return d, time.UTC, err
-	}
-	return d, zone(params["TZID"], def), err
-}
-
-// epoch turns a local date-time in tz into seconds since 1970. All-day (tz nil): as UTC.
-func epoch(d time.Time, tz *time.Location) int64 {
-	if tz == nil {
-		return d.Unix()
-	}
-	return localEpoch(d.Unix(), tz)
-}
-
-// localEpoch turns a wall clock (in seconds, as if it were UTC) in tz into seconds since 1970. A time in
-// the hour that is skipped in spring or repeated in autumn takes the offset from before the clock change,
-// as Python's zoneinfo does (fold=0); Go's time.Date would choose differently.
-func localEpoch(wall int64, tz *time.Location) int64 {
-	t := time.Unix(wall, 0).In(tz) // a first guess, at most a day away from the answer
-	for i := 0; i < 10; i++ {
-		_, off := t.Zone()
-		start, end := t.ZoneBounds()
-		// In wall clock time this offset runs from start + the larger of the two offsets around start,
-		// to end + the larger of the two offsets around end
-		if !start.IsZero() {
-			_, before := start.Add(-time.Second).Zone()
-			if wall < start.Unix()+int64(max(before, off)) {
-				t = start.Add(-time.Second)
-				continue
-			}
-		}
-		if !end.IsZero() {
-			_, after := end.Zone()
-			if wall >= end.Unix()+int64(max(off, after)) {
-				t = end
-				continue
-			}
-		}
-		return wall - int64(off)
-	}
-	_, off := t.Zone()
-	return wall - int64(off)
-}
-
-// A content line: name, parameters, value.
-type prop struct {
-	name   string
-	params map[string]string
-	value  string
-}
-
-// One VEVENT as read from the calendar.
-type event struct {
-	uid       string
-	rrule     map[string]string
-	exdates   map[int64]bool
-	hasRID    bool
-	rid       int64 // RECURRENCE-ID: the start of the occurrence this one replaces
-	title     string
-	loc       string
-	desc      string
-	cancelled bool
-	start     time.Time      // local date-time in tz
-	tz        *time.Location // nil: all-day
-	length    int64          // seconds
-}
-
-// parse reads the calendar -> (events, the calendar's own zone).
-func parse(ics string) ([]*event, *time.Location) {
-	lines := unfold(ics)
-	calTZ := time.UTC
-	for _, ln := range lines {
-		if strings.HasPrefix(strings.ToUpper(ln), "X-WR-TIMEZONE:") {
-			_, name, _ := strings.Cut(ln, ":")
-			calTZ = zone(strip(name), time.UTC)
-			break
-		}
-	}
-	var events []*event
-	var raw []prop
-	inEvent, depth := false, 0
-	for _, ln := range lines {
-		name, params, value := splitLine(ln)
-		if name == "BEGIN" {
-			if strings.ToUpper(value) == "VEVENT" && !inEvent {
-				inEvent, depth, raw = true, 0, nil
-			} else if inEvent {
-				depth++ // VALARM inside
-			}
-			continue
-		}
-		if name == "END" {
-			if inEvent {
-				if depth > 0 {
-					depth--
-				} else if strings.ToUpper(value) == "VEVENT" {
-					if e := makeEvent(raw, calTZ); e != nil {
-						events = append(events, e)
-					}
-					inEvent = false
-				}
-			}
-			continue
-		}
-		if inEvent && depth == 0 {
-			raw = append(raw, prop{name, params, value})
-		}
-	}
-	return events, calTZ
-}
-
-// makeEvent turns the lines of one VEVENT into an event, nil when it has no usable start (Python: _event).
-func makeEvent(raw []prop, calTZ *time.Location) *event {
+// newEvent makes an event of the properties of one VEVENT, nil when it cannot be read.
+func newEvent(props []property, calTZ *time.Location) *event {
 	e := &event{exdates: map[int64]bool{}}
-	var start, end time.Time
-	var startTZ, endTZ *time.Location
-	hasStart, hasEnd, hasDur := false, false, false
-	var dur int64
-	for _, p := range raw {
+	var end time.Time
+	var endTZ *time.Location
+	var hasStart, hasEnd, hasDuration bool
+	var duration int64
+	for _, p := range props {
 		var err error
 		switch p.name {
 		case "DTSTART":
-			start, startTZ, err = when(p.params, p.value, calTZ)
+			e.start, e.tz, err = parseTime(p.params, p.value, calTZ)
 			hasStart = true
 		case "DTEND":
-			end, endTZ, err = when(p.params, p.value, calTZ)
+			end, endTZ, err = parseTime(p.params, p.value, calTZ)
 			hasEnd = true
 		case "DURATION":
-			dur, hasDur = duration(p.value), true
+			duration, hasDuration = parseDuration(p.value), true
 		case "UID":
 			e.uid = p.value
 		case "RRULE":
-			e.rrule = map[string]string{}
+			e.rule = map[string]string{}
 			for _, part := range strings.Split(strings.ToUpper(p.value), ";") {
 				if k, v, ok := strings.Cut(part, "="); ok {
-					e.rrule[k] = v
+					e.rule[k] = v
 				}
 			}
 		case "EXDATE":
 			for _, v := range strings.Split(p.value, ",") {
-				d, tz, err2 := when(p.params, v, calTZ)
-				if err2 != nil {
+				t, tz, err := parseTime(p.params, v, calTZ)
+				if err != nil {
 					return nil
 				}
-				e.exdates[epoch(d, tz)] = true
+				e.exdates[unix(t, tz)] = true
 			}
 		case "RECURRENCE-ID":
-			var d time.Time
+			var t time.Time
 			var tz *time.Location
-			d, tz, err = when(p.params, p.value, calTZ)
-			e.rid, e.hasRID = epoch(d, tz), true
-		case "SUMMARY":
-			e.title = text(p.value, textMax)
-		case "LOCATION":
-			e.loc = text(p.value, textMax)
-		case "DESCRIPTION":
-			e.desc = text(plain(p.value), descMax)
-		case "STATUS":
-			if strings.ToUpper(p.value) == "CANCELLED" {
-				e.cancelled = true
+			if t, tz, err = parseTime(p.params, p.value, calTZ); err == nil {
+				id := unix(t, tz)
+				e.recurrenceID = &id
 			}
+		case "SUMMARY":
+			e.title = clean(p.value, 40)
+		case "LOCATION":
+			e.location = clean(p.value, 40)
+		case "DESCRIPTION":
+			e.description = clean(plainText(p.value), 80)
+		case "STATUS":
+			e.cancelled = strings.EqualFold(p.value, "CANCELLED")
 		}
 		if err != nil {
 			return nil
@@ -405,483 +224,304 @@ func makeEvent(raw []prop, calTZ *time.Location) *event {
 	if !hasStart {
 		return nil
 	}
-	e.start, e.tz = start, startTZ
-	// Length in seconds: from the dates for all-day, else between the two moments
 	switch {
-	case hasEnd && (endTZ == nil || e.tz == nil):
-		e.length = end.Unix() - start.Unix()
+	case hasEnd && (e.tz == nil || endTZ == nil):
+		e.length = end.Unix() - e.start.Unix() // a date on either side: compare the wall clocks
 	case hasEnd:
-		e.length = epoch(end, endTZ) - epoch(start, startTZ)
-	case hasDur:
-		e.length = dur
+		e.length = unix(end, endTZ) - unix(e.start, e.tz)
+	case hasDuration:
+		e.length = duration
 	case e.tz == nil:
 		e.length = day
 	}
-	if e.length < 0 {
-		e.length = 0
+	e.length = max(e.length, 0)
+
+	e.until = math.MaxInt64
+	if v := e.rule["UNTIL"]; v != "" {
+		def := cmp.Or(e.tz, time.UTC)
+		t, tz, err := parseTime(nil, v, def)
+		switch {
+		case err != nil:
+			return nil
+		case tz == nil:
+			e.until = unix(t, def) + day - 1 // a date includes that whole day
+		default:
+			e.until = unix(t, tz)
+		}
 	}
 	return e
 }
 
-var durationFormat = regexp.MustCompile(`^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$`)
+// parseTime reads a DATE or DATE-TIME. The zone is nil for a date, UTC for a time that ends in Z.
+func parseTime(params map[string]string, value string, calTZ *time.Location) (time.Time, *time.Location, error) {
+	value = strings.TrimSpace(value)
+	if params["VALUE"] == "DATE" || len(value) == 8 {
+		t, err := time.Parse("20060102", value[:min(len(value), 8)])
+		return t, nil, err
+	}
+	t, err := time.Parse("20060102T150405", value[:min(len(value), 15)])
+	if strings.HasSuffix(value, "Z") {
+		return t, time.UTC, err
+	}
+	return t, zone(params["TZID"], calTZ), err
+}
 
-// duration reads a DURATION (P1W, PT1H30M) in seconds, 0 when it cannot be read. The sign is ignored.
-func duration(v string) int64 {
-	m := durationFormat.FindStringSubmatch(strings.ToUpper(strip(v)))
+var zones sync.Map // name -> *time.Location: loading a zone reads a file each time
+
+func zone(name string, def *time.Location) *time.Location {
+	if name == "" || name == "Local" { // "Local" would be the server's own zone
+		return def
+	}
+	if loc, ok := zones.Load(name); ok {
+		return loc.(*time.Location)
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return def
+	}
+	zones.Store(name, loc)
+	return loc
+}
+
+// unix returns the moment the wall clock w shows in tz; a date (tz nil) counts as UTC.
+//
+// When the clock goes back, an hour comes twice: the first one counts. When it goes forward, an hour is
+// skipped: a time in it gets the offset from before the change. time.Date does not promise either, so the
+// offset of a day earlier is tried first, then the one in force at that moment.
+func unix(w time.Time, tz *time.Location) int64 {
+	wall := w.Unix()
+	if tz == nil {
+		return wall
+	}
+	_, before := time.Unix(wall-day, 0).In(tz).Zone()
+	t := wall - int64(before)
+	if _, now := time.Unix(t, 0).In(tz).Zone(); now != before {
+		// The clock changed in the last day. Use the new offset, unless w is in the skipped hour.
+		if _, check := time.Unix(wall-int64(now), 0).In(tz).Zone(); check == now {
+			t = wall - int64(now)
+		}
+	}
+	return t
+}
+
+var durationFormat = regexp.MustCompile(`^[+-]?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$`)
+
+// parseDuration reads a DURATION such as PT1H30M in seconds, 0 when it cannot.
+func parseDuration(v string) int64 {
+	m := durationFormat.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(v)))
 	if m == nil {
 		return 0
 	}
-	var n [5]int64
-	for i, s := range m[2:] {
-		n[i], _ = pyInt(s)
+	var seconds int64
+	for i, unit := range []int64{7 * day, day, 3600, 60, 1} {
+		n, _ := strconv.ParseInt(m[i+1], 10, 64)
+		seconds += n * unit
 	}
-	w, d, h, mi, s := n[0], n[1], n[2], n[3], n[4]
-	return (w*7+d)*day + h*3600 + mi*60 + s
+	return seconds
 }
 
-// --- Repeating events ------------------------------------------------------------------------------
+var unescape = strings.NewReplacer(`\\`, `\`, `\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";")
 
-// A BYDAY item: position (0: every one) and weekday (0 Monday .. 6 Sunday).
-type byDay struct{ pos, wd int }
+// clean turns a TEXT value into one line of at most limit characters; a cut text ends with "..".
+func clean(v string, limit int) string {
+	v = strings.Join(strings.Fields(unescape.Replace(v)), " ")
+	if r := []rune(v); len(r) > limit {
+		return strings.TrimRight(string(r[:limit-2]), " ") + ".."
+	}
+	return v
+}
+
+var (
+	lineBreak = regexp.MustCompile(`(?i)<br\s*/?>|</p>|</li>|</div>`)
+	tag       = regexp.MustCompile(`<[^>]{0,300}>`)
+)
+
+// plainText takes the HTML out of a description: Google sends HTML for events made on the web.
+func plainText(v string) string {
+	v = lineBreak.ReplaceAllString(v, " ")
+	return html.UnescapeString(tag.ReplaceAllString(v, ""))
+}
+
+var weekdays = map[string]time.Weekday{
+	"SU": time.Sunday, "MO": time.Monday, "TU": time.Tuesday, "WE": time.Wednesday,
+	"TH": time.Thursday, "FR": time.Friday, "SA": time.Saturday,
+}
+
+// A BYDAY item such as 3FR (the third Friday) or -1SU (the last Sunday). n is 0 for every one.
+type weekdayRule struct {
+	n   int
+	day time.Weekday
+}
 
 var byDayFormat = regexp.MustCompile(`^([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)$`)
 
-// byday reads BYDAY: "MO,3FR,-1SU".
-func byday(rule map[string]string) []byDay {
-	var out []byDay
-	for _, p := range strings.Split(rule["BYDAY"], ",") {
-		if m := byDayFormat.FindStringSubmatch(p); m != nil {
-			pos, _ := pyInt(m[1]) // empty: 0
-			out = append(out, byDay{small(pos), weekdays[m[2]]})
+func parseByDay(v string) []weekdayRule {
+	var out []weekdayRule
+	for _, s := range strings.Split(v, ",") {
+		if m := byDayFormat.FindStringSubmatch(s); m != nil {
+			n, _ := strconv.Atoi(m[1])
+			out = append(out, weekdayRule{n, weekdays[m[2]]})
 		}
 	}
 	return out
 }
 
-// small keeps a number from a rule within what an int holds, also on 32-bit machines; far beyond any
-// day, month or position, so it still matches nothing.
-func small(n int64) int {
-	return int(max(-1<<30, min(1<<30, n)))
+// matches reports whether d, in a month of last days, is this weekday and, with n set, the nth of the month.
+func (w weekdayRule) matches(d time.Time, last int) bool {
+	nth, nthFromEnd := (d.Day()-1)/7+1, -((last-d.Day())/7 + 1)
+	return d.Weekday() == w.day && (w.n == 0 || w.n == nth || w.n == nthFromEnd)
 }
 
-// ints reads a list of whole numbers such as BYMONTHDAY; what is not a number is skipped.
-func ints(rule map[string]string, key string) []int {
+func ints(v string) []int {
 	var out []int
-	for _, p := range strings.Split(rule[key], ",") {
-		if n, ok := pyInt(p); ok {
-			out = append(out, small(n))
+	for _, s := range strings.Split(v, ",") {
+		if n, err := strconv.Atoi(s); err == nil {
+			out = append(out, n)
 		}
 	}
 	return out
 }
 
-// date is midnight of y-m-d, as a local date.
-func date(y, m, d int) time.Time {
-	return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)
+// allows reports whether a BYMONTH or BYMONTHDAY list allows v: an empty list allows everything.
+func allows(list []int, v int) bool {
+	return len(list) == 0 || slices.Contains(list, v)
 }
 
-// combine is day at the time of day of start.
-func combine(d, start time.Time) time.Time {
-	return time.Date(d.Year(), d.Month(), d.Day(), start.Hour(), start.Minute(), start.Second(), 0, time.UTC)
-}
+// occurrences returns the starts (wall clock, as e.start) of a repeating event that may overlap lo..hi.
+func occurrences(e *event, lo, hi int64) []time.Time {
+	r := e.rule
+	interval, _ := strconv.Atoi(r["INTERVAL"])
+	interval = max(interval, 1)
+	count, _ := strconv.Atoi(r["COUNT"]) // 0: no limit
+	byDay := parseByDay(r["BYDAY"])
+	byMonthDay, byMonth, bySetPos := ints(r["BYMONTHDAY"]), ints(r["BYMONTH"]), ints(r["BYSETPOS"])
+	wkst, ok := weekdays[r["WKST"]]
+	if !ok {
+		wkst = time.Monday
+	}
+	daysIntoWeek := func(w time.Weekday) int { return (int(w) - int(wkst) + 7) % 7 }
+	first := time.Date(e.start.Year(), e.start.Month(), e.start.Day(), 0, 0, 0, 0, time.UTC)
 
-// daysIn is the number of days in month m of year y.
-func daysIn(y, m int) int {
-	return date(y, m+1, 0).Day()
-}
-
-// weekday is 0 for Monday .. 6 for Sunday, as Python's.
-func weekday(d time.Time) int {
-	return (int(d.Weekday()) + 6) % 7
-}
-
-// mod is a % b, never negative (as Python's %).
-func mod(a, b int) int {
-	return ((a % b) + b) % b
-}
-
-// contains reports whether list holds v.
-func contains(list []int, v int) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
-}
-
-// monthDays returns the days of month m that match (BYDAY with or without a position, BYMONTHDAY), sorted.
-func monthDays(y, m int, bd []byDay, bymonthday []int, startDay int) []int {
-	last := daysIn(y, m)
-	var days map[int]bool // nil: no rule yet
-	if len(bymonthday) > 0 {
-		days = map[int]bool{}
-		for _, d := range bymonthday {
-			if d <= 0 {
-				d = last + 1 + d
-			}
-			if d >= 1 && d <= last {
-				days[d] = true
-			}
-		}
-	}
-	if len(bd) > 0 {
-		hit := map[int]bool{}
-		for _, b := range bd {
-			var same []int
-			for d := 1; d <= last; d++ {
-				if weekday(date(y, m, d)) == b.wd {
-					same = append(same, d)
-				}
-			}
-			if b.pos == 0 {
-				for _, d := range same {
-					hit[d] = true
-				}
-			} else if b.pos > 0 && b.pos <= len(same) {
-				hit[same[b.pos-1]] = true
-			} else if b.pos < 0 && -b.pos <= len(same) {
-				hit[same[len(same)+b.pos]] = true
-			}
-		}
-		if days == nil {
-			days = hit
-		} else {
-			for d := range days {
-				if !hit[d] {
-					delete(days, d)
-				}
-			}
-		}
-	}
-	if days == nil {
-		days = map[int]bool{}
-		if startDay <= last {
-			days[startDay] = true
-		}
-	}
-	var out []int
-	for d := range days {
-		out = append(out, d)
-	}
-	sort.Ints(out)
-	return out
-}
-
-// setpos keeps the items BYSETPOS asks for (1 the first, -1 the last), sorted; all of them without BYSETPOS.
-func setpos(items []time.Time, rule map[string]string) []time.Time {
-	pos := ints(rule, "BYSETPOS")
-	if len(pos) == 0 {
-		return items
-	}
-	seen := map[int64]bool{}
-	var out []time.Time
-	for _, p := range pos {
-		var d time.Time
-		if p >= 1 && p <= len(items) {
-			d = items[p-1]
-		} else if p <= -1 && -p <= len(items) {
-			d = items[len(items)+p]
-		} else {
-			continue
-		}
-		if !seen[d.Unix()] {
-			seen[d.Unix()] = true
-			out = append(out, d)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Before(out[j]) })
-	return out
-}
-
-// occurrences returns the start times (local, in the event's zone) of a repeating event whose occurrence
-// may overlap [lo, hi] (epoch). An error when the rule runs past the year 9999 or names a month that
-// does not exist, as Python's dates then fail.
-func occurrences(e *event, lo, hi int64) ([]time.Time, error) {
-	rule, start, tz := e.rrule, e.start, e.tz
-	freq := rule["FREQ"]
-	interval := int(max(1, clamp(rule["INTERVAL"], 1, 10000, 1)))
-	count := int(clamp(rule["COUNT"], 1, 100000, 0))
-	hasUntil, until := false, int64(0)
-	if rule["UNTIL"] != "" {
-		def := tz
-		if def == nil {
-			def = time.UTC
-		}
-		d, utz, err := when(map[string]string{}, rule["UNTIL"], def)
-		if err == nil {
-			// A date-only UNTIL includes that whole day
-			if utz == nil {
-				until = epoch(d, def) + 86399
-			} else {
-				until = epoch(d, utz)
-			}
-			hasUntil = true
-		}
-	}
-	bd, bymonthday, bymonth := byday(rule), ints(rule, "BYMONTHDAY"), ints(rule, "BYMONTH")
-	wkst := 0
-	if w, ok := weekdays[rule["WKST"]]; ok {
-		wkst = w
-	}
 	var out []time.Time
 	made := 0
-
-	// emit handles one candidate date: false when the rule is over
-	emit := func(d time.Time) bool {
-		d = combine(d, start)
-		if d.Before(start) {
+	// add takes one day the rule gives; false when the rule has ended.
+	add := func(d time.Time) bool {
+		d = d.Add(e.start.Sub(first)) // the event's time of day
+		if d.Before(e.start) {
 			return true
 		}
-		t := epoch(d, tz)
-		if hasUntil && t > until {
+		t := unix(d, e.tz)
+		if t > e.until {
 			return false
 		}
 		made++
 		if t+e.length >= lo && t <= hi {
 			out = append(out, d)
 		}
-		if count > 0 && made >= count {
-			return false
-		}
-		return t <= hi
-	}
-	// emitAll emits the dates in order and stops at the first false, as Python's all()
-	emitAll := func(days []time.Time) bool {
-		for _, d := range days {
-			if !emit(d) {
-				return false
-			}
-		}
-		return true
+		return (count == 0 || made < count) && t <= hi
 	}
 
-	day0 := date(start.Year(), int(start.Month()), start.Day())
-	// Without COUNT the past can be skipped: jump whole periods to just before lo
-	skip := 0
-	if count == 0 {
-		gap := lo - e.length - epoch(start, tz)
-		per := map[string]int64{"DAILY": day, "WEEKLY": 7 * day, "MONTHLY": 31 * day, "YEARLY": 366 * day}[freq]
-		if gap > 0 && per > 0 {
-			skip = max(0, int(gap/(per*int64(interval)))-1)
-		}
+	n := 0 // the period: 0 is the one of the first start
+	// Without COUNT nothing before lo has to be counted, so start a period before it.
+	period := map[string]int64{"DAILY": day, "WEEKLY": 7 * day, "MONTHLY": 31 * day, "YEARLY": 366 * day}[r["FREQ"]]
+	if gap := lo - e.length - unix(e.start, e.tz); count == 0 && period > 0 && gap > 0 {
+		n = max(0, int(gap/(period*int64(interval)))-1)
 	}
-	n := skip
-	for steps := 0; steps < maxSteps; steps++ {
-		if freq == "DAILY" {
-			d := day0.AddDate(0, 0, n*interval)
-			if d.Year() > lastYear {
-				return nil, errOutOfRange
+	for steps := 0; steps < 20000; steps, n = steps+1, n+1 {
+		var from time.Time // the first day of the period
+		var days []time.Time
+		switch r["FREQ"] {
+		case "DAILY":
+			from = first.AddDate(0, 0, n*interval)
+			weekdayOK := len(byDay) == 0 || slices.ContainsFunc(byDay, func(w weekdayRule) bool { return w.day == from.Weekday() })
+			if weekdayOK && allows(byMonth, int(from.Month())) && allows(byMonthDay, from.Day()) {
+				days = []time.Time{from}
 			}
-			hasDay := len(bd) == 0
-			for _, b := range bd {
-				hasDay = hasDay || weekday(d) == b.wd
-			}
-			ok := hasDay && (len(bymonth) == 0 || contains(bymonth, int(d.Month()))) &&
-				(len(bymonthday) == 0 || contains(bymonthday, d.Day()))
-			if ok && !emit(d) {
-				break
-			}
-			if !ok && epoch(combine(d, start), tz) > hi {
-				break
-			}
-		} else if freq == "WEEKLY" {
-			week := day0.AddDate(0, 0, -mod(weekday(day0)-wkst, 7))
-			if week.Year() < 1 {
-				return nil, errOutOfRange
-			}
-			week = week.AddDate(0, 0, 7*n*interval)
-			if week.Year() > lastYear {
-				return nil, errOutOfRange
-			}
-			wds := []int{mod(weekday(day0)-wkst, 7)}
-			if len(bd) > 0 {
-				wds = nil
-				for _, b := range bd {
-					wds = append(wds, mod(b.wd-wkst, 7))
+		case "WEEKLY":
+			from = first.AddDate(0, 0, 7*n*interval-daysIntoWeek(first.Weekday()))
+			offsets := []int{daysIntoWeek(first.Weekday())}
+			if len(byDay) > 0 {
+				offsets = nil
+				for _, w := range byDay {
+					offsets = append(offsets, daysIntoWeek(w.day))
 				}
-				sort.Ints(wds)
+				slices.Sort(offsets)
 			}
-			var days []time.Time
-			for _, w := range wds {
-				d := week.AddDate(0, 0, w)
-				if d.Year() > lastYear {
-					return nil, errOutOfRange
-				}
-				if len(bymonth) == 0 || contains(bymonth, int(d.Month())) {
+			for _, o := range offsets {
+				if d := from.AddDate(0, 0, o); allows(byMonth, int(d.Month())) {
 					days = append(days, d)
 				}
 			}
-			if !emitAll(setpos(days, rule)) {
-				break
+		case "MONTHLY":
+			from = time.Date(first.Year(), first.Month()+time.Month(n*interval), 1, 0, 0, 0, 0, time.UTC)
+			if allows(byMonth, int(from.Month())) {
+				days = monthDays(from, byDay, byMonthDay, first.Day())
 			}
-			if epoch(combine(week, start), tz) > hi {
-				break
-			}
-		} else if freq == "MONTHLY" {
-			mi := day0.Year()*12 + int(day0.Month()) - 1 + n*interval
-			y, m := mi/12, mi%12+1
-			if y > lastYear {
-				return nil, errOutOfRange
-			}
-			var days []time.Time
-			if len(bymonth) == 0 || contains(bymonth, m) {
-				for _, d := range monthDays(y, m, bd, bymonthday, day0.Day()) {
-					days = append(days, date(y, m, d))
-				}
-			}
-			if !emitAll(setpos(days, rule)) {
-				break
-			}
-			if epoch(date(y, m, 1), tz) > hi {
-				break
-			}
-		} else if freq == "YEARLY" {
-			y := day0.Year() + n*interval
-			if y > yearlyLimit {
-				break
-			}
-			months := bymonth
+		case "YEARLY":
+			// A BYDAY with a position counts within each month here, not within the year: rare, and simpler.
+			from = time.Date(first.Year()+n*interval, 1, 1, 0, 0, 0, 0, time.UTC)
+			months := byMonth
 			if len(months) == 0 {
-				months = []int{int(day0.Month())}
+				months = []int{int(first.Month())}
 			}
-			var days []time.Time
 			for _, m := range months {
-				if m < 1 || m > 12 {
-					return nil, errors.New("no such month")
-				}
-				if len(bd) > 0 || len(bymonthday) > 0 || len(bymonth) > 0 {
-					// BYDAY with a position and no BYMONTH counts within the year; rare, treated per start month
-					for _, d := range monthDays(y, m, bd, bymonthday, day0.Day()) {
-						days = append(days, date(y, m, d))
-					}
-				} else if day0.Day() <= daysIn(y, m) {
-					days = append(days, date(y, m, day0.Day()))
+				if m >= 1 && m <= 12 {
+					days = append(days, monthDays(from.AddDate(0, m-1, 0), byDay, byMonthDay, first.Day())...)
 				}
 			}
-			sort.SliceStable(days, func(i, j int) bool { return days[i].Before(days[j]) })
-			if !emitAll(setpos(days, rule)) {
-				break
+			slices.SortFunc(days, time.Time.Compare)
+		default:
+			return nil
+		}
+		for _, d := range setPos(days, bySetPos) {
+			if !add(d) {
+				return out
 			}
-			if epoch(date(y, 1, 1), tz) > hi {
-				break
-			}
-		} else {
+		}
+		if unix(from, e.tz) > hi {
 			break
 		}
-		n++
 	}
-	return out, nil
+	return out
 }
 
-// An event as the watch gets it.
-type entry struct {
-	start, end int64
-	allDay     int
-	title      string
-	loc        string
-	desc       string
+// monthDays returns the days of the month that BYDAY and BYMONTHDAY pick, or without those the event's own day.
+func monthDays(month time.Time, byDay []weekdayRule, byMonthDay []int, ownDay int) []time.Time {
+	last := month.AddDate(0, 1, -1).Day()
+	var out []time.Time
+	for d := 1; d <= last; d++ {
+		date := month.AddDate(0, 0, d-1)
+		ok := d == ownDay
+		if len(byDay) > 0 || len(byMonthDay) > 0 {
+			// A negative BYMONTHDAY counts from the end: -1 is the last day.
+			ok = (len(byMonthDay) == 0 || slices.Contains(byMonthDay, d) || slices.Contains(byMonthDay, d-last-1)) &&
+				(len(byDay) == 0 || slices.ContainsFunc(byDay, func(w weekdayRule) bool { return w.matches(date, last) }))
+		}
+		if ok {
+			out = append(out, date)
+		}
+	}
+	return out
 }
 
-// list is the entry as the watch reads it: [start, end, all-day, title, place, description].
-func (e entry) list() []any {
-	return []any{e.start, e.end, e.allDay, e.title, e.loc, e.desc}
-}
-
-// events returns all events that run or start between lo and hi (epoch), by start.
-func events(ics string, lo, hi int64, allday bool) ([]entry, error) {
-	evs, _ := parse(ics)
-	// Changed single occurrences replace the one the rule gives: (uid, original start)
-	type occurrence struct {
-		uid   string
-		start int64
+// setPos keeps the days of one period that BYSETPOS picks: 1 the first, -1 the last.
+func setPos(days []time.Time, positions []int) []time.Time {
+	if len(positions) == 0 {
+		return days
 	}
-	moved := map[occurrence]bool{}
-	for _, e := range evs {
-		if e.hasRID {
-			moved[occurrence{e.uid, e.rid}] = true
+	var picked []int
+	for _, p := range positions {
+		if p < 0 {
+			p += len(days) + 1
+		}
+		if p >= 1 && p <= len(days) {
+			picked = append(picked, p-1)
 		}
 	}
-	var out []entry
-	for _, e := range evs {
-		ad := e.tz == nil
-		if (ad && !allday) || e.cancelled {
-			continue
-		}
-		slack := int64(0)
-		if ad {
-			slack = alldaySlack
-		}
-		repeats := len(e.rrule) > 0 && !e.hasRID
-		starts := []time.Time{e.start}
-		if repeats {
-			var err error
-			if starts, err = occurrences(e, lo-slack, hi); err != nil {
-				return nil, err
-			}
-		}
-		for _, s := range starts {
-			t := epoch(s, e.tz)
-			if repeats && (e.exdates[t] || moved[occurrence{e.uid, t}]) {
-				continue
-			}
-			end := t + e.length
-			if t > hi || end+slack <= lo {
-				continue
-			}
-			allDay := 0
-			if ad {
-				allDay = 1
-			}
-			out = append(out, entry{t, end, allDay, e.title, e.loc, e.desc})
-		}
+	slices.Sort(picked)
+	var out []time.Time
+	for _, i := range slices.Compact(picked) {
+		out = append(out, days[i])
 	}
-	// By start, then all-day first, then by end
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.start != b.start {
-			return a.start < b.start
-		}
-		if a.allDay != b.allDay {
-			return a.allDay > b.allDay
-		}
-		return a.end < b.end
-	})
-	return out, nil
-}
-
-// --- Pages -----------------------------------------------------------------------------------------
-
-// trim returns the first events that fit in size bytes of JSON, and the start of the first one left out
-// (0: none). The first ones always go, without description when that helps. Events with the same start
-// stay together, so the next page can go on from that start.
-func trim(ev []entry, size int) ([]entry, int64) {
-	out := []entry{}
-	used := jsonOverhead
-	for i, e := range ev {
-		b := len(toJSON(e.list())) + 1
-		if used+b > size {
-			if i >= first && e.start != out[len(out)-1].start {
-				return out, e.start
-			}
-			if i < first {
-				e.desc = ""
-				b = len(toJSON(e.list())) + 1
-			}
-		}
-		out = append(out, e)
-		used += b
-	}
-	return out, 0
-}
-
-// toJSON writes v as compact JSON in UTF-8, with < > & as they are (as Python's json.dumps).
-func toJSON(v any) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return []byte(`{"err":500}`) // not reached: only numbers and valid UTF-8 text go in
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	return out
 }

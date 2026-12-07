@@ -1,22 +1,17 @@
 # Python
 
-Needs Python 3.9 or newer, no packages. On Windows also run `pip install tzdata` (the time zones).
+One file, no packages. Needs Python 3.9 or newer; on Windows also `pip install tzdata` for the time zones.
 
-```
-python3 proxy.py
-```
+1. Copy `proxy.py` and `holidays.json` to your server, both in the same folder (or `holidays.json` one folder up).
+2. Run `python3 proxy.py`. It listens on port 8080, `PORT=8000 python3 proxy.py` picks another one.
+3. Open it in a browser. `{"err":400}` means it works.
+4. Put the address in the app: Settings > Own proxy address.
 
-It listens on port 8080. Settings are environment variables:
+Want to keep others out? Start it with `PROXY_SECRET=<your secret>` and add `?t=<your secret>` to the address in
+the app.
 
-| Variable | Meaning |
-|---|---|
-| `PORT` | Another port |
-| `PROXY_SECRET` | A word of your own. Requests then need `?t=<that word>`: put it behind the address in the app |
-
-`holidays.json` (one folder up) has to stay next to the script or one folder above it, for the holidays in the app.
-
-The script speaks plain http. Put a web server with a certificate in front of it, see
-[HTTPS is required](../README.md#https-is-required). With Caddy that is one line:
+The script speaks plain http, and the app needs https with a real certificate, see the
+[main README](../README.md#https-required-on-garmin-watches). With Caddy in front of it that is one line:
 
 ```
 caddy reverse-proxy --from calendar.example.com --to localhost:8080

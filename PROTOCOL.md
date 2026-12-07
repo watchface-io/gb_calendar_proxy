@@ -1,7 +1,6 @@
 # What the watch asks and what the proxy answers
 
-Every implementation in this project does the same thing. `python/proxy.py` is the reference: when this text and that
-script disagree, the script is right.
+Every version in this project does the same thing. When in doubt, the test in `test/` decides.
 
 ## The request
 
@@ -68,6 +67,7 @@ The proxy keeps nothing between two requests.
   `RECURRENCE-ID` replaces one.
 - A repeating event keeps its local time over a clock change (a 9:00 meeting stays at 9:00).
 - Cancelled events (`STATUS:CANCELLED`) are left out.
+- An event that can't be read (a broken date or repeat rule) is skipped. The rest of the calendar still comes.
 
 ## Holidays
 

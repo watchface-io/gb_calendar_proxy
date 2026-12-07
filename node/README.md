@@ -1,79 +1,14 @@
-# Calendar - GB proxy in JavaScript
+# JavaScript
 
-The same proxy as `../python/proxy.py`, in JavaScript, in two forms:
+No packages. `calendar.mjs` does the work, `server.mjs` runs it on Node 18 or newer, `worker.mjs` as a Cloudflare
+Worker.
 
-- `server.mjs`: a small web server for Node.
-- `worker.mjs`: a Cloudflare Worker.
+The Worker is what I would pick: it is free and gets https for free. In this folder run `npx wrangler deploy`, then put
+the `https://….workers.dev` address it shows in the app: Settings > Own proxy address.
 
-Both use `calendar.mjs`, which does the real work. What the proxy does is described in `../PROTOCOL.md`.
+With Node, run `node node/server.mjs` from the project folder. It listens on port 8080, `PORT` changes that, and it finds
+`holidays.json` next to it or one folder up. You need to put https in front of it yourself, see the
+[main README](../README.md#https-required-on-garmin-watches).
 
-Use an `https://` address in the app: every request holds your calendar's secret address. A Cloudflare Worker
-gets HTTPS for free, with no server of your own, so for most people the Worker is the easiest way. With Node you
-have to add HTTPS yourself, for example by putting a web server with a certificate (Caddy, nginx) in front of it.
-
-No packages are needed, and nothing is logged.
-
-## With Node
-
-Requirements: Node 18 or newer.
-
-```
-node node/server.mjs
-```
-
-It listens on port 8080. Settings, all optional, are environment variables:
-
-| Variable | Meaning |
-|---|---|
-| `PORT` | The port to listen on (8080) |
-| `PROXY_SECRET` | When set, a request must carry `t=<this>`: put `?t=<this>` behind the address in the app |
-| `ICAL_TEST_FEED` | Tests only: a file that is read in place of any calendar address |
-
-For example:
-
-```
-PORT=8081 PROXY_SECRET=choose-something-long node node/server.mjs
-```
-
-and in the app: `https://your.server/?t=choose-something-long`.
-
-Holidays need `holidays.json`, which the server reads from its own folder or the folder above it.
-
-## As a Cloudflare Worker
-
-Requirements: a free Cloudflare account and Node (for the `wrangler` tool, which `npx` fetches for you).
-
-In this folder (`node/`):
-
-```
-npx wrangler login
-npx wrangler deploy
-```
-
-Wrangler shows the Worker's address, something like `https://calendar-gb-proxy.<your-name>.workers.dev`.
-Put that address in the app.
-
-To set a secret (recommended):
-
-```
-npx wrangler secret put PROXY_SECRET
-```
-
-Type the secret when asked, then put `?t=<the secret>` behind the address in the app. The secret takes effect
-right away; there is no need to deploy again.
-
-`holidays.json` (in the folder above) is built into the Worker when you deploy. The name of the Worker is in
-`wrangler.toml`; change it there if you like.
-
-The free plan allows plenty of requests for one person, but only a little processing time per request. A very big
-calendar can go over that and then gives an error; Cloudflare's paid plan allows more.
-
-## Testing
-
-```
-ICAL_TEST_FEED=test/fixture.ics node node/server.mjs
-python3 test/conformance.py http://127.0.0.1:8080/
-```
-
-Run both from the folder above this one. The test prints `All good` when the answers are the same as the Python
-proxy's.
+Want to keep others out? For the Worker run `npx wrangler secret put PROXY_SECRET`, for Node set `PROXY_SECRET`,
+and add `?t=<your secret>` to the address in the app.

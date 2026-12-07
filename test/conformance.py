@@ -26,6 +26,8 @@ CASES = {
     "the past": {"u": U, "s": T0 - 92 * DAY, "e": T0 - 60, "mem": 20000},
     "one day": {"u": U, "s": T0 + 3 * DAY + 36000, "e": T0 + 4 * DAY, "mem": 20000},
     "far ahead": {"u": U, "s": T0 + 1500 * DAY, "e": T0 + 1560 * DAY, "mem": 35000},
+    # 16 December 15:00 UTC: an event without an end starts there, and a next page may start there too
+    "a next page from an event without an end": {"u": U, "s": T0 + 9 * DAY + 54000, "e": T0 + 10 * DAY, "c": 1, "mem": 20000},
     "holidays": {"hd": 7, "l": 8389354, "s": T0, "e": T0 + 30 * DAY, "mem": 35000},
 }
 ERRORS = {
