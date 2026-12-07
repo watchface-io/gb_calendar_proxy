@@ -1,0 +1,211 @@
+{
+ "_": "Holiday calendars of Google: the watch's language number -> [Google's language, the country that goes with it]; countries: the app's country setting (1 = the first)",
+ "languages": {
+  "8389355": [
+   "en",
+   "usa"
+  ],
+  "8389354": [
+   "nl",
+   "dutch"
+  ],
+  "8389358": [
+   "de",
+   "german"
+  ],
+  "8389357": [
+   "fr",
+   "french"
+  ],
+  "8389369": [
+   "es",
+   "spain"
+  ],
+  "8389362": [
+   "it",
+   "italian"
+  ],
+  "8389365": [
+   "pt",
+   "portuguese"
+  ],
+  "8389370": [
+   "sv",
+   "swedish"
+  ],
+  "8389363": [
+   "no",
+   "norwegian"
+  ],
+  "8389353": [
+   "da",
+   "danish"
+  ],
+  "8389356": [
+   "fi",
+   "finnish"
+  ],
+  "8389364": [
+   "pl",
+   "polish"
+  ],
+  "8389352": [
+   "cs",
+   "czech"
+  ],
+  "8389367": [
+   "sk",
+   "slovak"
+  ],
+  "8389368": [
+   "sl",
+   "slovenian"
+  ],
+  "8389360": [
+   "hu",
+   "hungarian"
+  ],
+  "8389361": [
+   "hr",
+   "croatian"
+  ],
+  "8390799": [
+   "ro",
+   "romanian"
+  ],
+  "8389921": [
+   "bg",
+   "bulgarian"
+  ],
+  "8389359": [
+   "el",
+   "greek"
+  ],
+  "8389774": [
+   "tr",
+   "turkish"
+  ],
+  "8389366": [
+   "ru",
+   "russian"
+  ],
+  "8390800": [
+   "uk",
+   "ukrainian"
+  ],
+  "8390796": [
+   "et",
+   "ee"
+  ],
+  "8390797": [
+   "lv",
+   "latvian"
+  ],
+  "8390798": [
+   "lt",
+   "lithuanian"
+  ],
+  "8389373": [
+   "ja",
+   "japanese"
+  ],
+  "8389696": [
+   "ko",
+   "south_korea"
+  ],
+  "8389372": [
+   "zh-CN",
+   "china"
+  ],
+  "8389371": [
+   "zh-TW",
+   "taiwan"
+  ],
+  "8389548": [
+   "th",
+   "th"
+  ],
+  "8390206": [
+   "vi",
+   "vietnamese"
+  ],
+  "8389578": [
+   "id",
+   "indonesian"
+  ],
+  "8389579": [
+   "ms",
+   "malaysia"
+  ],
+  "8389920": [
+   "ar",
+   "saudiarabian"
+  ],
+  "8389919": [
+   "he",
+   "usa"
+  ]
+ },
+ "countries": [
+  "usa",
+  "uk",
+  "canadian",
+  "australian",
+  "new_zealand",
+  "irish",
+  "dutch",
+  "be",
+  "german",
+  "austrian",
+  "ch",
+  "french",
+  "spain",
+  "portuguese",
+  "italian",
+  "swedish",
+  "norwegian",
+  "danish",
+  "finnish",
+  "is",
+  "polish",
+  "czech",
+  "slovak",
+  "hungarian",
+  "romanian",
+  "bulgarian",
+  "greek",
+  "turkish",
+  "russian",
+  "ukrainian",
+  "ee",
+  "latvian",
+  "lithuanian",
+  "croatian",
+  "slovenian",
+  "lu",
+  "japanese",
+  "south_korea",
+  "china",
+  "taiwan",
+  "hong_kong",
+  "singapore",
+  "indian",
+  "indonesian",
+  "malaysia",
+  "philippines",
+  "th",
+  "vietnamese",
+  "brazilian",
+  "mexican",
+  "ar",
+  "cl",
+  "co",
+  "pe",
+  "sa",
+  "eg",
+  "ng",
+  "ke",
+  "ae",
+  "saudiarabian"
+ ]
+}
