@@ -9,9 +9,22 @@ here="$(cd "$(dirname "$0")" && pwd)"
 export PORT="${PORT:-8080}"
 export ICAL_TEST_FEED="$here/fixture.ics"
 
+# Own process group, so whatever the command starts (a wrapper's child, dotnet's app) stops with it
+set -m
 "$@" &
 pid=$!
-trap 'kill $pid 2>/dev/null' EXIT
+set +m
+
+stop() {
+    kill -TERM -- -$pid 2>/dev/null
+    for _ in $(seq 1 20); do
+        kill -0 -- -$pid 2>/dev/null || return 0
+        sleep 0.25
+    done
+    kill -KILL -- -$pid 2>/dev/null
+    return 0
+}
+trap stop EXIT
 
 for _ in $(seq 1 120); do
     curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break

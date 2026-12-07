@@ -1,6 +1,6 @@
 # Python
 
-One file, no packages. Needs Python 3.9 or newer; on Windows also `pip install tzdata` for the time zones.
+One file, no packages. Needs Python 3.10 or newer; on Windows also `pip install tzdata` for the time zones.
 
 1. Copy `proxy.py` and `holidays.json` to your server, both in the same folder (or `holidays.json` one folder up).
 2. Run `python3 proxy.py`. It listens on port 8080, `PORT=8000 python3 proxy.py` picks another one.
